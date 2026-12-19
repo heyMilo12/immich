@@ -40,6 +40,7 @@ class VideoPlayerNotifier extends StateNotifier<VideoPlayerState> {
   NativeVideoPlayerController? _controller;
   Timer? _bufferingTimer;
   Timer? _seekTimer;
+  Duration? _pendingSeekPosition;
   VideoPlaybackStatus? _holdStatus;
 
   @override
@@ -97,12 +98,26 @@ class VideoPlayerNotifier extends StateNotifier<VideoPlayerState> {
 
   Future<void> _flushSeek() async {
     final timer = _seekTimer;
-    if (timer == null || !timer.isActive) {
+    if (timer != null && timer.isActive) {
+      timer.cancel();
+    }
+
+    final pending = _pendingSeekPosition;
+    if (pending == null) {
       return;
     }
 
-    timer.cancel();
-    await _controller?.seekTo(state.position.inMilliseconds);
+    _pendingSeekPosition = null;
+    await _controller?.seekTo(pending.inMilliseconds);
+  }
+
+  void previewSeek(Duration position) {
+    if (_controller == null || state.position == position) {
+      return;
+    }
+
+    _pendingSeekPosition = position;
+    state = state.copyWith(position: position);
   }
 
   void seekTo(Duration position) {
@@ -110,15 +125,10 @@ class VideoPlayerNotifier extends StateNotifier<VideoPlayerState> {
       return;
     }
 
+    _seekTimer?.cancel();
+    _pendingSeekPosition = null;
     state = state.copyWith(position: position);
-
-    if (_seekTimer?.isActive ?? false) {
-      return;
-    }
-
-    _seekTimer = Timer(const Duration(milliseconds: 150), () {
-      unawaited(_controller?.seekTo(state.position.inMilliseconds));
-    });
+    unawaited(_controller?.seekTo(position.inMilliseconds));
   }
 
   void toggle() {
@@ -153,11 +163,14 @@ class VideoPlayerNotifier extends StateNotifier<VideoPlayerState> {
       case VideoPlaybackStatus.playing || VideoPlaybackStatus.buffering:
         unawaited(play());
       default:
+        unawaited(_flushSeek());
     }
   }
 
   Future<void> restart() async {
-    seekTo(Duration.zero);
+    _seekTimer?.cancel();
+    _pendingSeekPosition = Duration.zero;
+    state = state.copyWith(position: Duration.zero);
     await play();
   }
 
@@ -208,7 +221,7 @@ class VideoPlayerNotifier extends StateNotifier<VideoPlayerState> {
   }
 
   void onNativePositionChanged() {
-    if (!mounted || (_seekTimer?.isActive ?? false)) {
+    if (!mounted || (_seekTimer?.isActive ?? false) || _holdStatus != null) {
       return;
     }
 

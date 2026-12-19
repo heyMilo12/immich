@@ -66,7 +66,7 @@ class _VideoControlsState extends ConsumerState<VideoControls> {
     ref.read(_provider.notifier).toggle();
   }
 
-  void _onSeek(bool isCasting, double value) {
+  void _onSeekPreview(bool isCasting, double value) {
     final seekTo = Duration(microseconds: value.toInt());
 
     if (isCasting) {
@@ -74,7 +74,17 @@ class _VideoControlsState extends ConsumerState<VideoControls> {
       return;
     }
 
-    ref.read(_provider.notifier).seekTo(seekTo);
+    ref.read(_provider.notifier).previewSeek(seekTo);
+  }
+
+  void _onSeekEnd(bool isCasting, double value) {
+    if (isCasting) {
+      return;
+    }
+
+    final notifier = ref.read(_provider.notifier);
+    notifier.previewSeek(Duration(microseconds: value.toInt()));
+    notifier.release();
   }
 
   @override
@@ -146,8 +156,8 @@ class _VideoControlsState extends ConsumerState<VideoControls> {
             inactiveColor: whiteOpacity75,
             padding: EdgeInsets.zero,
             onChangeStart: (_) => notifier.hold(),
-            onChangeEnd: (_) => notifier.release(),
-            onChanged: isLoaded ? (value) => _onSeek(isCasting, value) : null,
+            onChangeEnd: (value) => _onSeekEnd(isCasting, value),
+            onChanged: isLoaded ? (value) => _onSeekPreview(isCasting, value) : null,
           ),
         ],
       ),

@@ -5,9 +5,17 @@ import android.content.SharedPreferences
 import android.security.KeyChain
 import androidx.annotation.OptIn
 import androidx.core.content.edit
+import android.net.Uri
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.ResolvingDataSource
+import androidx.media3.datasource.TransferListener
+import androidx.media3.datasource.cache.CacheDataSink
+import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
+import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.datasource.cronet.CronetDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import app.alextran.immich.BuildConfig
@@ -78,6 +86,8 @@ private enum class AuthCookie(val cookieName: String, val httpOnly: Boolean) {
 object HttpClientManager {
   private const val CACHE_SIZE_BYTES = 100L * 1024 * 1024  // 100MiB
   const val MEDIA_CACHE_SIZE_BYTES = 1024L * 1024 * 1024  // 1GiB
+  private const val VIDEO_CACHE_SIZE_BYTES = 1024L * 1024 * 1024  // 1GiB
+  private const val VIDEO_CACHE_FRAGMENT_BYTES = 2L * 1024 * 1024  // 2MiB
   private const val KEEP_ALIVE_CONNECTIONS = 10
   private const val KEEP_ALIVE_DURATION_MINUTES = 5L
   private const val MAX_REQUESTS_PER_HOST = 64
@@ -93,6 +103,9 @@ object HttpClientManager {
     private set
   private lateinit var cronetStorageDir: File
   val cronetExecutor: ExecutorService = Executors.newFixedThreadPool(4)
+  private val videoCronetExecutor: ExecutorService = Executors.newFixedThreadPool(2)
+  @OptIn(UnstableApi::class)
+  private var videoCache: SimpleCache? = null
 
   private val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
 
@@ -156,6 +169,7 @@ object HttpClientManager {
 
       cronetStorageDir = File(context.cacheDir, "cronet").apply { mkdirs() }
       cronetEngine = buildCronetEngine()
+      videoCache = buildVideoCache(appContext)
 
       initialized = true
     }
@@ -290,24 +304,102 @@ object HttpClientManager {
       cronetEngine?.shutdown()
       val deletionResult = deleteFolderAndGetSize(cronetStoragePath.toPath())
       cronetEngine = buildCronetEngine()
-      deletionResult
+      deletionResult + clearVideoCache()
     }
   }
 
   val cronetStoragePath: File get() = cronetStorageDir
 
   @OptIn(UnstableApi::class)
+  private fun buildVideoCache(context: Context): SimpleCache? {
+    return runCatching {
+      val dir = File(context.cacheDir, "video_cache").apply { mkdirs() }
+      SimpleCache(
+        dir,
+        LeastRecentlyUsedCacheEvictor(VIDEO_CACHE_SIZE_BYTES),
+        StandaloneDatabaseProvider(context)
+      )
+    }.getOrNull()
+  }
+
+  @OptIn(UnstableApi::class)
+  private suspend fun clearVideoCache(): Long = withContext(Dispatchers.IO) {
+    val cache = videoCache ?: return@withContext 0L
+    val usedBefore = cache.cacheSpace
+    runCatching {
+      cache.keys.toList().forEach { key ->
+        cache.removeResource(key)
+      }
+    }
+    usedBefore
+  }
+
+  @OptIn(UnstableApi::class)
   fun createDataSourceFactory(headers: Map<String, String>): DataSource.Factory {
-    return if (isMtls) {
+    val upstreamFactory: DataSource.Factory = if (isMtls) {
       OkHttpDataSource.Factory(client.newBuilder().cache(null).build())
     } else {
       ResolvingDataSource.Factory(
-        CronetDataSource.Factory(cronetEngine!!, cronetExecutor)
+        CronetDataSource.Factory(cronetEngine!!, videoCronetExecutor)
       ) { dataSpec ->
         val newHeaders = dataSpec.httpRequestHeaders.toMutableMap()
         newHeaders.putAll(getAuthHeaders(dataSpec.uri.toString()))
+        // Prevent Cronet from double-caching partial MP4 range responses in the thumbnail cache.
         newHeaders["Cache-Control"] = "no-store"
         dataSpec.buildUpon().setHttpRequestHeaders(newHeaders).build()
+      }
+    }
+
+    val cache = videoCache ?: return upstreamFactory
+    val cacheDataSourceFactory = CacheDataSource.Factory()
+      .setCache(cache)
+      .setUpstreamDataSourceFactory(upstreamFactory)
+      .setCacheWriteDataSinkFactory(
+        CacheDataSink.Factory()
+          .setCache(cache)
+          .setFragmentSize(VIDEO_CACHE_FRAGMENT_BYTES)
+      )
+      .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+
+    return DataSource.Factory {
+      PlaybackOnlyCacheDataSource(cacheDataSourceFactory, upstreamFactory)
+    }
+  }
+
+  @OptIn(UnstableApi::class)
+  private class PlaybackOnlyCacheDataSource(
+    private val cacheDataSourceFactory: DataSource.Factory,
+    private val upstreamDataSourceFactory: DataSource.Factory,
+  ) : DataSource {
+    private var active: DataSource? = null
+    private val listeners = mutableListOf<TransferListener>()
+
+    override fun addTransferListener(transferListener: TransferListener) {
+      listeners.add(transferListener)
+      active?.addTransferListener(transferListener)
+    }
+
+    override fun open(dataSpec: DataSpec): Long {
+      val useCache = dataSpec.uri.path?.endsWith("/video/playback") == true
+      val ds = (if (useCache) cacheDataSourceFactory else upstreamDataSourceFactory).createDataSource()
+      listeners.forEach { ds.addTransferListener(it) }
+      active = ds
+      return ds.open(dataSpec)
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+      active?.read(buffer, offset, length) ?: -1
+
+    override fun getUri(): Uri? = active?.uri
+
+    override fun getResponseHeaders(): Map<String, List<String>> =
+      active?.responseHeaders ?: emptyMap()
+
+    override fun close() {
+      try {
+        active?.close()
+      } finally {
+        active = null
       }
     }
   }
@@ -315,7 +407,7 @@ object HttpClientManager {
   fun buildCronetEngine(): CronetEngine {
     return CronetEngine.Builder(appContext)
       .enableHttp2(true)
-      .enableQuic(true)
+      .enableQuic(false)
       .enableBrotli(true)
       .setStoragePath(cronetStorageDir.absolutePath)
       .setUserAgent(USER_AGENT)

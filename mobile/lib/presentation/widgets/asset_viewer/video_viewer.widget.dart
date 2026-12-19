@@ -74,7 +74,7 @@ class NativeVideoViewerState extends ConsumerState<NativeVideoViewer> with Widge
     }
 
     // Prevent unnecessary loading when swiping between assets.
-    _loadTimer = Timer(const Duration(milliseconds: 200), _loadVideo);
+    _loadTimer = Timer(const Duration(milliseconds: 100), _loadVideo);
   }
 
   @override
